@@ -150,6 +150,12 @@ struct Args {
     #[arg(long, default_value = "true", num_args = 0..=1, default_missing_value = "true")]
     skip_auth: bool,
 
+    /// Watch events the API server retains per resource prefix for resumed
+    /// watches. Default: 0 when the storage backend replays from a revision
+    /// itself (etcd, sqlite, redis, redb). Set 0 to disable.
+    #[arg(long)]
+    watch_history_events: Option<usize>,
+
     /// Disable kube-proxy (useful when iptables is not available)
     #[arg(long)]
     disable_proxy: bool,
@@ -418,6 +424,7 @@ async fn run() -> Result<()> {
         tls_self_signed: args.tls,
         tls_san: args.tls_san.clone(),
         skip_auth: args.skip_auth,
+        watch_history_events: args.watch_history_events,
         console_dir: args.console_dir.map(std::path::PathBuf::from),
         client_ca_file: args.client_ca_file.clone(),
         ..Default::default()

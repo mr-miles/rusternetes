@@ -218,6 +218,25 @@ impl StorageBackend {
     pub fn new_memory() -> Self {
         StorageBackend::Memory(Arc::new(MemoryStorage::new()))
     }
+
+    /// Whether `watch_from_revision` replays events from the backend's own
+    /// durable revision log (and reports a compacted revision as an error).
+    ///
+    /// When this is true, an API-server-side history buffer is redundant:
+    /// resumed watches are served by the store. The in-memory backend ignores
+    /// the revision and only streams live events, so it returns false.
+    pub fn replays_from_revision(&self) -> bool {
+        match self {
+            StorageBackend::Etcd(_) => true,
+            #[cfg(feature = "sqlite")]
+            StorageBackend::Sqlite(_) => true,
+            #[cfg(feature = "redis")]
+            StorageBackend::Redis(_) => true,
+            #[cfg(feature = "redb")]
+            StorageBackend::Redb(_) => true,
+            StorageBackend::Memory(_) => false,
+        }
+    }
 }
 
 async fn connect_with_retry<T, F>(backend: &str, mut connect: impl FnMut() -> F) -> Result<T>

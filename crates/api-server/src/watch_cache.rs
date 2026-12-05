@@ -15,10 +15,27 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, watch, RwLock};
 use tracing::{debug, error, info};
 
-/// Maximum number of events to retain in the history ring buffer per prefix
-/// K8s default watch cache capacity is 1000 events.
-/// 5000 × 26 prefixes × ~3KB = ~390MB of memory.
-const HISTORY_CAPACITY: usize = 500;
+/// Default number of events retained in the history ring buffer per prefix,
+/// for storage backends that cannot replay from a revision themselves.
+///
+/// Worst case memory is roughly `capacity × object size × active prefixes`
+/// (500 × ~3KB × 26 ≈ 40MB for typical objects), and each entry holds the full
+/// object JSON, so large Secrets/ConfigMaps can push this much higher.
+pub const DEFAULT_HISTORY_CAPACITY: usize = 500;
+
+/// History capacity used when the caller does not choose one explicitly.
+///
+/// Backends whose `watch_from_revision` replays from a durable revision log
+/// (etcd, SQLite/Redis via rhino, redb) serve resumed watches themselves, so
+/// the API server keeps no history of its own (capacity 0). Only backends
+/// without replay (the in-memory test backend) keep a buffer.
+pub fn default_history_capacity(storage: &StorageBackend) -> usize {
+    if storage.replays_from_revision() {
+        0
+    } else {
+        DEFAULT_HISTORY_CAPACITY
+    }
+}
 
 /// A cached watch event with metadata
 #[derive(Debug, Clone)]
@@ -50,15 +67,53 @@ pub struct WatchCache {
     storage: Arc<StorageBackend>,
     /// Ring buffer of recent events per prefix for history replay
     history: Arc<RwLock<HashMap<String, VecDeque<CachedWatchEvent>>>>,
+    /// Max events kept per prefix in `history`; 0 disables history entirely.
+    history_capacity: usize,
 }
 
 impl WatchCache {
     pub fn new(storage: Arc<StorageBackend>) -> Self {
+        let capacity = default_history_capacity(&storage);
+        Self::with_history_capacity(storage, capacity)
+    }
+
+    /// Create a cache that retains up to `history_capacity` events per prefix.
+    /// Zero disables history: resumed watches are served only by storage and
+    /// a revision storage cannot replay is answered with `410 Gone`.
+    pub fn with_history_capacity(storage: Arc<StorageBackend>, history_capacity: usize) -> Self {
         Self {
             watchers: Arc::new(RwLock::new(HashMap::new())),
             storage,
             history: Arc::new(RwLock::new(HashMap::new())),
+            history_capacity,
         }
+    }
+
+    /// Fallback for a resumed watch whose replay storage could not start.
+    ///
+    /// Serves from the history buffer when it covers `since_revision`.
+    /// Otherwise returns the response to send: `410 Gone` when storage said the
+    /// revision is compacted (clients relist), or `429 Retry-After` for other
+    /// storage errors such as a revision that is not available yet.
+    pub(crate) async fn replay_fallback(
+        &self,
+        prefix: &str,
+        since_revision: i64,
+        cause: &rusternetes_common::Error,
+    ) -> std::result::Result<WatchStream, Response> {
+        debug!(
+            "Storage could not replay {} from revision {}: {}",
+            prefix, since_revision, cause
+        );
+        if let Some((history, rx)) = self.subscribe_from(prefix, since_revision).await {
+            return Ok(broadcast_to_stream_with_history(history, rx));
+        }
+        Err(match cause {
+            rusternetes_common::Error::Gone(msg) => {
+                rusternetes_common::Error::Gone(msg.clone()).into_response()
+            }
+            _ => Self::retry_response(since_revision),
+        })
     }
 
     /// The request can use a direct storage read or storage-backed watch, but
@@ -142,6 +197,7 @@ impl WatchCache {
         let storage = self.storage.clone();
         let prefix_owned = prefix.to_string();
         let history_ref = self.history.clone();
+        let history_capacity = self.history_capacity;
         let watchers_ref = self.watchers.clone();
         // Namespaced prefixes look like `/registry/<kind>/<namespace>/` (>= 4 slashes).
         // Ephemeral test namespaces are deleted after each test; reaping idle
@@ -225,15 +281,16 @@ impl WatchCache {
                                 Err(_) => break,
                             };
 
-                            // Append to history ring buffer
-                            {
+                            // Append to history ring buffer (skipped when disabled,
+                            // so no lock, no clone and no retained JSON).
+                            if history_capacity > 0 {
                                 let mut hist: tokio::sync::RwLockWriteGuard<
                                     '_,
                                     HashMap<String, VecDeque<CachedWatchEvent>>,
                                 > = history_ref.write().await;
                                 let buf = hist.entry(prefix_owned.clone()).or_default();
                                 buf.push_back(cached.clone());
-                                while buf.len() > HISTORY_CAPACITY {
+                                while buf.len() > history_capacity {
                                     buf.pop_front();
                                 }
                             }
@@ -271,6 +328,12 @@ impl WatchCache {
         prefix: &str,
         since_revision: i64,
     ) -> Option<(Vec<CachedWatchEvent>, broadcast::Receiver<CachedWatchEvent>)> {
+        // With history disabled there is nothing to replay; don't start a
+        // shared watch just to return None.
+        if self.history_capacity == 0 {
+            return None;
+        }
+
         // Subscribe first to avoid missing events between history query and subscribe
         let rx = self.subscribe(prefix).await;
 
@@ -371,6 +434,69 @@ pub fn broadcast_to_stream_with_history(
 mod tests {
     use super::*;
     use axum::http::StatusCode;
+
+    #[test]
+    fn default_history_capacity_follows_backend_replay_support() {
+        // The in-memory backend ignores the revision, so it keeps a buffer.
+        let memory = StorageBackend::new_memory();
+        assert!(!memory.replays_from_revision());
+        assert_eq!(default_history_capacity(&memory), DEFAULT_HISTORY_CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn disabled_history_does_not_start_a_watch_or_replay() {
+        let cache = WatchCache::with_history_capacity(Arc::new(StorageBackend::new_memory()), 0);
+        assert!(cache.subscribe_from("/registry/pods/", 5).await.is_none());
+        // No shared watch was spawned just to answer a replay request.
+        assert!(cache.watchers.read().await.is_empty());
+        assert!(cache.history.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn replay_fallback_without_history_maps_compaction_to_410() {
+        let cache = WatchCache::with_history_capacity(Arc::new(StorageBackend::new_memory()), 0);
+
+        let gone = rusternetes_common::Error::Gone("too old resource version: 3 (9)".into());
+        let response = cache
+            .replay_fallback("/registry/pods/", 3, &gone)
+            .await
+            .err()
+            .expect("no history, so the caller must get a response");
+        assert_eq!(response.status(), StatusCode::GONE);
+
+        // Other storage errors keep the existing retry behaviour.
+        let other = rusternetes_common::Error::Storage("connection reset".into());
+        let response = cache
+            .replay_fallback("/registry/pods/", 3, &other)
+            .await
+            .err()
+            .expect("no history, so the caller must get a response");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    #[tokio::test]
+    async fn history_is_bounded_by_the_configured_capacity() {
+        let storage = Arc::new(StorageBackend::new_memory());
+        let cache = WatchCache::with_history_capacity(storage.clone(), 3);
+        let rx = cache.subscribe("/registry/configmaps/").await;
+        drop(rx);
+        for i in 0..10 {
+            let cm = serde_json::json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": format!("cm{i}"), "namespace": "default"},
+            });
+            let _: serde_json::Value = storage
+                .create(&format!("/registry/configmaps/default/cm{i}"), &cm)
+                .await
+                .unwrap();
+        }
+        // Let the shared watch task drain its stream.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let history = cache.history.read().await;
+        let len = history.get("/registry/configmaps/").map_or(0, |b| b.len());
+        assert!(len <= 3, "history grew past its capacity: {len}");
+    }
 
     #[tokio::test]
     async fn cache_replay_requires_coverage_for_the_requested_revision() {

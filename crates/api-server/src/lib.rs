@@ -59,6 +59,10 @@ pub struct ApiServerConfig {
     /// When set, the API server requires clients to present a certificate signed
     /// by this CA. The CN field becomes the username and O fields become groups.
     pub client_ca_file: Option<String>,
+    /// Events of watch history the API server keeps per resource prefix.
+    /// `None` picks a default from the storage backend: 0 when the store
+    /// replays resumed watches itself, otherwise `DEFAULT_HISTORY_CAPACITY`.
+    pub watch_history_events: Option<usize>,
 }
 
 impl Default for ApiServerConfig {
@@ -77,6 +81,7 @@ impl Default for ApiServerConfig {
             prometheus_url: None,
             console_dir: None,
             client_ca_file: None,
+            watch_history_events: None,
         }
     }
 }
@@ -230,7 +235,8 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
         .with_tls_credentials_required(config.tls && config.client_ca_file.is_some())
         .with_local_pod_runtime(config.local_pod_runtime)
         .with_ca_cert(ca_cert_pem)
-        .with_prometheus_client(prom_client),
+        .with_prometheus_client(prom_client)
+        .with_watch_history_events(config.watch_history_events),
     );
 
     // Pre-allocate ClusterIPs
