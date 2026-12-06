@@ -410,4 +410,87 @@ mod redb {
             );
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Compacted revisions
+    //
+    // redb compacts its revision log in the background. A client resuming at
+    // a revision older than that must be told the revision is gone so it
+    // relists. The store is the source of truth for replay; the API server
+    // does not keep a second copy of recent history to serve from instead.
+    // -----------------------------------------------------------------------
+
+    /// Compact the store up to its latest revision.
+    fn compact_to_latest(storage: &StorageBackend) {
+        let StorageBackend::Redb(redb) = storage else {
+            panic!("expected the redb backend");
+        };
+        let latest = redb.store().revision();
+        redb.store().compact(latest).unwrap();
+    }
+
+    /// A revision the store has compacted is `410 Gone` on every watch path,
+    /// never `429`, which means "try again, your revision is not here yet".
+    ///
+    /// Fails today: the API server falls back to its own history, finds none
+    /// and answers `429 Retry-After`, so the client retries the same stale
+    /// revision forever instead of relisting.
+    #[tokio::test]
+    async fn compacted_resource_version_is_410_gone_on_every_site() {
+        let (storage, _dir) = redb_storage().await;
+        let router = router_for(storage.clone());
+
+        for site in sites() {
+            create(&storage, &site, "old").await;
+            let last_seen = storage.current_revision().await.unwrap().to_string();
+            create(&storage, &site, "newer-1").await;
+            create(&storage, &site, "newer-2").await;
+            compact_to_latest(&storage);
+
+            let response = watch_at(&router, &site, &last_seen).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::GONE,
+                "{}: a compacted resourceVersion must be 410 so clients relist",
+                site.name
+            );
+        }
+    }
+
+    /// What the store has compacted is gone, even if this API server happened
+    /// to see those events live. The API server must not serve a replay the
+    /// store itself no longer vouches for.
+    ///
+    /// Fails today: a live watcher fills the API server's history buffer, and
+    /// the resume is then served from that buffer (`200`) after the store has
+    /// answered `Gone`.
+    #[tokio::test]
+    async fn compacted_resource_version_is_not_served_from_api_server_history() {
+        let (storage, _dir) = redb_storage().await;
+        let router = router_for(storage.clone());
+        let site = &sites()[0];
+
+        // A live watcher, so the API server sees (and could remember) events.
+        let mut live = Watch::new(watch_live(&router, site).await);
+        create(&storage, site, "h-1").await;
+        create(&storage, site, "h-2").await;
+        create(&storage, site, "h-3").await;
+        let events = live
+            .wait_for_names(&["h-1", "h-2", "h-3"], Duration::from_secs(5))
+            .await
+            .expect("live watcher did not see the events");
+        let first_rv = events[0]["object"]["metadata"]["resourceVersion"]
+            .as_str()
+            .expect("event has a resourceVersion")
+            .to_string();
+
+        compact_to_latest(&storage);
+
+        let response = watch_at(&router, site, &first_rv).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::GONE,
+            "a revision the store compacted must not be replayed from API-server memory"
+        );
+    }
 }
