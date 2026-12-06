@@ -33,3 +33,6 @@ etcd-data/
 
 # Work tracking (local only)
 .work/
+
+# Footprint benchmark output
+bench-results/
