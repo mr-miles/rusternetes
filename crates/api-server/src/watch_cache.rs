@@ -15,10 +15,27 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, watch, RwLock};
 use tracing::{debug, error, info};
 
-/// Maximum number of events to retain in the history ring buffer per prefix
-/// K8s default watch cache capacity is 1000 events.
-/// 5000 × 26 prefixes × ~3KB = ~390MB of memory.
-const HISTORY_CAPACITY: usize = 500;
+/// Default number of events retained in the history ring buffer per prefix,
+/// for storage backends that cannot replay from a revision themselves.
+///
+/// Worst case memory is roughly `capacity × object size × active prefixes`
+/// (500 × ~3KB × 26 ≈ 40MB for typical objects), and each entry holds the full
+/// object JSON, so large Secrets/ConfigMaps can push this much higher.
+pub const DEFAULT_HISTORY_CAPACITY: usize = 500;
+
+/// History capacity used when the caller does not choose one explicitly.
+///
+/// Backends whose `watch_from_revision` replays from a durable revision log
+/// (etcd, SQLite/Redis via rhino, redb) serve resumed watches themselves, so
+/// the API server keeps no history of its own (capacity 0). Only backends
+/// without replay (the in-memory test backend) keep a buffer.
+pub fn default_history_capacity(storage: &StorageBackend) -> usize {
+    if storage.replays_from_revision() {
+        0
+    } else {
+        DEFAULT_HISTORY_CAPACITY
+    }
+}
 
 /// A cached watch event with metadata
 #[derive(Debug, Clone)]
@@ -50,14 +67,25 @@ pub struct WatchCache {
     storage: Arc<StorageBackend>,
     /// Ring buffer of recent events per prefix for history replay
     history: Arc<RwLock<HashMap<String, VecDeque<CachedWatchEvent>>>>,
+    /// Max events kept per prefix in `history`; 0 disables history entirely.
+    history_capacity: usize,
 }
 
 impl WatchCache {
     pub fn new(storage: Arc<StorageBackend>) -> Self {
+        let capacity = default_history_capacity(&storage);
+        Self::with_history_capacity(storage, capacity)
+    }
+
+    /// Create a cache that retains up to `history_capacity` events per prefix.
+    /// Zero disables history: resumed watches are served only by storage and
+    /// a revision storage cannot replay is answered with `410 Gone`.
+    pub fn with_history_capacity(storage: Arc<StorageBackend>, history_capacity: usize) -> Self {
         Self {
             watchers: Arc::new(RwLock::new(HashMap::new())),
             storage,
             history: Arc::new(RwLock::new(HashMap::new())),
+            history_capacity,
         }
     }
 
@@ -169,6 +197,7 @@ impl WatchCache {
         let storage = self.storage.clone();
         let prefix_owned = prefix.to_string();
         let history_ref = self.history.clone();
+        let history_capacity = self.history_capacity;
         let watchers_ref = self.watchers.clone();
         // Namespaced prefixes look like `/registry/<kind>/<namespace>/` (>= 4 slashes).
         // Ephemeral test namespaces are deleted after each test; reaping idle
@@ -252,15 +281,16 @@ impl WatchCache {
                                 Err(_) => break,
                             };
 
-                            // Append to history ring buffer
-                            {
+                            // Append to history ring buffer (skipped when disabled,
+                            // so no lock, no clone and no retained JSON).
+                            if history_capacity > 0 {
                                 let mut hist: tokio::sync::RwLockWriteGuard<
                                     '_,
                                     HashMap<String, VecDeque<CachedWatchEvent>>,
                                 > = history_ref.write().await;
                                 let buf = hist.entry(prefix_owned.clone()).or_default();
                                 buf.push_back(cached.clone());
-                                while buf.len() > HISTORY_CAPACITY {
+                                while buf.len() > history_capacity {
                                     buf.pop_front();
                                 }
                             }
@@ -298,6 +328,12 @@ impl WatchCache {
         prefix: &str,
         since_revision: i64,
     ) -> Option<(Vec<CachedWatchEvent>, broadcast::Receiver<CachedWatchEvent>)> {
+        // With history disabled there is nothing to replay; don't start a
+        // shared watch just to return None.
+        if self.history_capacity == 0 {
+            return None;
+        }
+
         // Subscribe first to avoid missing events between history query and subscribe
         let rx = self.subscribe(prefix).await;
 
