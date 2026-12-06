@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-use crate::watch_cache::WatchCache;
 use crate::{middleware::AuthContext, state::ApiServerState};
 use axum::{
     body::Body,
@@ -21,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{interval, timeout};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{debug, error, info};
+use tracing::{debug, info};
 
 /// Kubernetes watch event types
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,16 +230,14 @@ where
                 stream
             }
             Err(e) => {
-                error!(
-                    "Failed to create watch from revision {}: {}, falling back to cache",
-                    since_rev, e
-                );
-                let Some((history, rx)) =
-                    state.watch_cache.subscribe_from(&prefix, since_rev).await
-                else {
-                    return Ok(WatchCache::retry_response(since_rev));
-                };
-                crate::watch_cache::broadcast_to_stream_with_history(history, rx)
+                match state
+                    .watch_cache
+                    .replay_fallback(&prefix, since_rev, &e)
+                    .await
+                {
+                    Ok(stream) => stream,
+                    Err(response) => return Ok(response),
+                }
             }
         }
     } else {
@@ -758,16 +755,14 @@ where
                 stream
             }
             Err(e) => {
-                error!(
-                    "Failed to create watch from revision {}: {}, falling back to cache",
-                    since_rev, e
-                );
-                let Some((history, rx)) =
-                    state.watch_cache.subscribe_from(&prefix, since_rev).await
-                else {
-                    return Ok(WatchCache::retry_response(since_rev));
-                };
-                crate::watch_cache::broadcast_to_stream_with_history(history, rx)
+                match state
+                    .watch_cache
+                    .replay_fallback(&prefix, since_rev, &e)
+                    .await
+                {
+                    Ok(stream) => stream,
+                    Err(response) => return Ok(response),
+                }
             }
         }
     } else {
@@ -2519,13 +2514,11 @@ pub async fn watch_cluster_scoped_json(
                 // Specific RV: replay history from that revision
                 let stream = match state.storage.watch_from_revision(&prefix, rv + 1).await {
                     Ok(stream) => stream,
-                    Err(_) => {
-                        let Some((history, rx)) =
-                            state.watch_cache.subscribe_from(&prefix, rv).await
-                        else {
-                            return Ok(WatchCache::retry_response(rv));
-                        };
-                        crate::watch_cache::broadcast_to_stream_with_history(history, rx)
+                    Err(e) => {
+                        match state.watch_cache.replay_fallback(&prefix, rv, &e).await {
+                            Ok(stream) => stream,
+                            Err(response) => return Ok(response),
+                        }
                     }
                 };
                 // A resumed watch should not resend the initial list.

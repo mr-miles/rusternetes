@@ -61,6 +61,33 @@ impl WatchCache {
         }
     }
 
+    /// Fallback for a resumed watch whose replay storage could not start.
+    ///
+    /// Serves from the history buffer when it covers `since_revision`.
+    /// Otherwise returns the response to send: `410 Gone` when storage said the
+    /// revision is compacted (clients relist), or `429 Retry-After` for other
+    /// storage errors such as a revision that is not available yet.
+    pub(crate) async fn replay_fallback(
+        &self,
+        prefix: &str,
+        since_revision: i64,
+        cause: &rusternetes_common::Error,
+    ) -> std::result::Result<WatchStream, Response> {
+        debug!(
+            "Storage could not replay {} from revision {}: {}",
+            prefix, since_revision, cause
+        );
+        if let Some((history, rx)) = self.subscribe_from(prefix, since_revision).await {
+            return Ok(broadcast_to_stream_with_history(history, rx));
+        }
+        Err(match cause {
+            rusternetes_common::Error::Gone(msg) => {
+                rusternetes_common::Error::Gone(msg.clone()).into_response()
+            }
+            _ => Self::retry_response(since_revision),
+        })
+    }
+
     /// The request can use a direct storage read or storage-backed watch, but
     /// neither can yet satisfy a resourceVersion ahead of storage itself.
     pub(crate) async fn retry_after_for_future_revision(
