@@ -173,3 +173,56 @@ impl ApiServerState {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::watch_cache::DEFAULT_HISTORY_CAPACITY;
+    use rusternetes_common::{
+        auth::TokenManager, authz::AlwaysAllowAuthorizer, observability::MetricsRegistry,
+    };
+
+    fn state() -> ApiServerState {
+        ApiServerState::new(
+            Arc::new(StorageBackend::new_memory()),
+            Arc::new(TokenManager::new(b"test-secret")),
+            Arc::new(AlwaysAllowAuthorizer),
+            Arc::new(MetricsRegistry::new()),
+            true,
+        )
+    }
+
+    #[test]
+    fn watch_history_defaults_to_the_backend_derived_capacity() {
+        // The in-memory backend cannot replay, so it keeps the default buffer.
+        assert_eq!(
+            state().watch_cache.history_capacity(),
+            DEFAULT_HISTORY_CAPACITY
+        );
+        assert_eq!(
+            state()
+                .with_watch_history_events(None)
+                .watch_cache
+                .history_capacity(),
+            DEFAULT_HISTORY_CAPACITY
+        );
+    }
+
+    #[test]
+    fn watch_history_events_overrides_the_default() {
+        assert_eq!(
+            state()
+                .with_watch_history_events(Some(0))
+                .watch_cache
+                .history_capacity(),
+            0
+        );
+        assert_eq!(
+            state()
+                .with_watch_history_events(Some(7))
+                .watch_cache
+                .history_capacity(),
+            7
+        );
+    }
+}

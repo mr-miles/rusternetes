@@ -89,6 +89,12 @@ impl WatchCache {
         }
     }
 
+    /// Configured history capacity, for tests of the wiring that sets it.
+    #[cfg(test)]
+    pub(crate) fn history_capacity(&self) -> usize {
+        self.history_capacity
+    }
+
     /// Fallback for a resumed watch whose replay storage could not start.
     ///
     /// Serves from the history buffer when it covers `since_revision`.
@@ -434,6 +440,88 @@ pub fn broadcast_to_stream_with_history(
 mod tests {
     use super::*;
     use axum::http::StatusCode;
+
+    #[test]
+    fn default_history_capacity_follows_backend_replay_support() {
+        // The in-memory backend ignores the revision, so it keeps a buffer.
+        let memory = StorageBackend::new_memory();
+        assert!(!memory.replays_from_revision());
+        assert_eq!(default_history_capacity(&memory), DEFAULT_HISTORY_CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn disabled_history_does_not_start_a_watch_or_replay() {
+        let cache = WatchCache::with_history_capacity(Arc::new(StorageBackend::new_memory()), 0);
+        assert!(cache.subscribe_from("/registry/pods/", 5).await.is_none());
+        // No shared watch was spawned just to answer a replay request.
+        assert!(cache.watchers.read().await.is_empty());
+        assert!(cache.history.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn replay_fallback_without_history_maps_compaction_to_410() {
+        let cache = WatchCache::with_history_capacity(Arc::new(StorageBackend::new_memory()), 0);
+
+        let gone = rusternetes_common::Error::Gone("too old resource version: 3 (9)".into());
+        let response = cache
+            .replay_fallback("/registry/pods/", 3, &gone)
+            .await
+            .err()
+            .expect("no history, so the caller must get a response");
+        assert_eq!(response.status(), StatusCode::GONE);
+
+        // Other storage errors keep the existing retry behaviour.
+        let other = rusternetes_common::Error::Storage("connection reset".into());
+        let response = cache
+            .replay_fallback("/registry/pods/", 3, &other)
+            .await
+            .err()
+            .expect("no history, so the caller must get a response");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    /// Create `count` ConfigMaps and wait until the shared watch has processed
+    /// every one: history is appended before an event is broadcast, so once the
+    /// receiver has seen them all the buffer is final.
+    async fn feed_events(cache: &WatchCache, storage: &StorageBackend, count: usize) {
+        let prefix = "/registry/configmaps/";
+        let mut rx = cache.subscribe(prefix).await;
+        for i in 0..count {
+            let cm = serde_json::json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": format!("cm{i}"), "namespace": "default"},
+            });
+            let _: serde_json::Value = storage
+                .create(&format!("/registry/configmaps/default/cm{i}"), &cm)
+                .await
+                .unwrap();
+        }
+        for _ in 0..count {
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("timed out waiting for the shared watch")
+                .expect("broadcast channel closed");
+        }
+    }
+
+    #[tokio::test]
+    async fn history_keeps_only_the_newest_events_up_to_capacity() {
+        let storage = Arc::new(StorageBackend::new_memory());
+        let cache = WatchCache::with_history_capacity(storage.clone(), 3);
+        feed_events(&cache, &storage, 10).await;
+        let history = cache.history.read().await;
+        let buffer = history.get("/registry/configmaps/").expect("history recorded");
+        assert_eq!(buffer.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn disabled_history_records_nothing_for_live_events() {
+        let storage = Arc::new(StorageBackend::new_memory());
+        let cache = WatchCache::with_history_capacity(storage.clone(), 0);
+        feed_events(&cache, &storage, 5).await;
+        assert!(cache.history.read().await.is_empty());
+    }
 
     #[tokio::test]
     async fn cache_replay_requires_coverage_for_the_requested_revision() {

@@ -1245,4 +1245,20 @@ mod tests {
 
         server.abort();
     }
+
+    #[test]
+    fn watch_history_events_is_optional_and_parses_zero() {
+        let default = Args::try_parse_from(["rusternetes"]).unwrap();
+        assert_eq!(default.watch_history_events, None);
+
+        let disabled =
+            Args::try_parse_from(["rusternetes", "--watch-history-events", "0"]).unwrap();
+        assert_eq!(disabled.watch_history_events, Some(0));
+
+        let sized = Args::try_parse_from(["rusternetes", "--watch-history-events", "500"]).unwrap();
+        assert_eq!(sized.watch_history_events, Some(500));
+
+        assert!(Args::try_parse_from(["rusternetes", "--watch-history-events", "-1"]).is_err());
+        assert!(Args::try_parse_from(["rusternetes", "--watch-history-events", "many"]).is_err());
+    }
 }

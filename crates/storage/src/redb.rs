@@ -462,4 +462,10 @@ mod tests {
             Err(Error::Gone(_))
         ));
     }
+
+    #[tokio::test]
+    async fn backend_reports_that_it_replays_from_a_revision() {
+        let s = storage("replays-flag").await;
+        assert!(crate::StorageBackend::Redb(s).replays_from_revision());
+    }
 }

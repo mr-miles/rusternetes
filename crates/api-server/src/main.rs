@@ -385,3 +385,25 @@ async fn main() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_history_events_is_optional_and_parses_zero() {
+        assert_eq!(
+            Args::try_parse_from(["api-server"])
+                .unwrap()
+                .watch_history_events,
+            None
+        );
+        assert_eq!(
+            Args::try_parse_from(["api-server", "--watch-history-events", "0"])
+                .unwrap()
+                .watch_history_events,
+            Some(0)
+        );
+        assert!(Args::try_parse_from(["api-server", "--watch-history-events", "many"]).is_err());
+    }
+}

@@ -481,3 +481,14 @@ mod connection_tests {
         assert_eq!(result, "connected");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_backend_does_not_replay_from_a_revision() {
+        // It ignores the revision and only streams live events.
+        assert!(!StorageBackend::new_memory().replays_from_revision());
+    }
+}
