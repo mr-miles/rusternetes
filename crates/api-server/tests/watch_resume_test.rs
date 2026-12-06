@@ -410,4 +410,49 @@ mod redb {
             );
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Compacted revisions
+    //
+    // redb compacts its revision log in the background. A client resuming at
+    // a revision older than that must be told the revision is gone so it
+    // relists.
+    // -----------------------------------------------------------------------
+
+    /// Compact the store up to its latest revision.
+    fn compact_to_latest(storage: &StorageBackend) {
+        let StorageBackend::Redb(redb) = storage else {
+            panic!("expected the redb backend");
+        };
+        let latest = redb.store().revision();
+        redb.store().compact(latest).unwrap();
+    }
+
+    /// A revision the store has compacted is `410 Gone` on every watch path,
+    /// never `429`, which means "try again, your revision is not here yet".
+    ///
+    /// Fails today: the API server falls back to its own history, finds none
+    /// and answers `429 Retry-After`, so the client retries the same stale
+    /// revision forever instead of relisting.
+    #[tokio::test]
+    async fn compacted_resource_version_is_410_gone_on_every_site() {
+        let (storage, _dir) = redb_storage().await;
+        let router = router_for(storage.clone());
+
+        for site in sites() {
+            create(&storage, &site, "old").await;
+            let last_seen = storage.current_revision().await.unwrap().to_string();
+            create(&storage, &site, "newer-1").await;
+            create(&storage, &site, "newer-2").await;
+            compact_to_latest(&storage);
+
+            let response = watch_at(&router, &site, &last_seen).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::GONE,
+                "{}: a compacted resourceVersion must be 410 so clients relist",
+                site.name
+            );
+        }
+    }
 }
