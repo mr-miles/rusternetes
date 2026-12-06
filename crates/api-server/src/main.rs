@@ -57,6 +57,12 @@ struct Args {
     #[arg(long)]
     skip_auth: bool,
 
+    /// Watch events retained per resource prefix for resumed watches.
+    /// Default: 0 when the storage backend replays from a revision itself
+    /// (etcd, sqlite, redis, redb), otherwise 500. Set 0 to disable.
+    #[arg(long)]
+    watch_history_events: Option<usize>,
+
     /// Storage backend: "etcd" or "sqlite"
     #[arg(long, default_value = "etcd")]
     storage_backend: String,
@@ -291,7 +297,8 @@ async fn main() -> Result<()> {
         ApiServerState::new(storage, token_manager, authorizer, metrics, args.skip_auth)
             .with_tls_credentials_required(args.tls && args.client_ca_file.is_some())
             .with_ca_cert(ca_cert_pem)
-            .with_prometheus_client(prometheus_client),
+            .with_prometheus_client(prometheus_client)
+            .with_watch_history_events(args.watch_history_events),
     );
 
     // Pre-allocate ClusterIPs from existing services to prevent collisions after restart

@@ -569,13 +569,15 @@ pub async fn watch_custom_resources(
             .await
         {
             Ok(stream) => stream,
-            Err(_) => {
-                let Some((history, rx)) =
-                    state.watch_cache.subscribe_from(&prefix, since_rev).await
-                else {
-                    return Ok(crate::watch_cache::WatchCache::retry_response(since_rev));
-                };
-                crate::watch_cache::broadcast_to_stream_with_history(history, rx)
+            Err(e) => {
+                match state
+                    .watch_cache
+                    .replay_fallback(&prefix, since_rev, &e)
+                    .await
+                {
+                    Ok(stream) => stream,
+                    Err(response) => return Ok(response),
+                }
             }
         }
     } else {

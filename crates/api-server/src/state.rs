@@ -84,6 +84,22 @@ impl ApiServerState {
         }
     }
 
+    /// Override how many watch events are retained per prefix for replay.
+    ///
+    /// `None` keeps the backend-derived default (see
+    /// [`crate::watch_cache::default_history_capacity`]); `Some(0)` disables
+    /// history. Must be called before the first watch is served: it replaces
+    /// the cache, which holds no state until then.
+    pub fn with_watch_history_events(mut self, events: Option<usize>) -> Self {
+        if let Some(events) = events {
+            self.watch_cache = Arc::new(WatchCache::with_history_capacity(
+                self.storage.clone(),
+                events,
+            ));
+        }
+        self
+    }
+
     pub fn with_tls_credentials_required(mut self, required: bool) -> Self {
         self.require_tls_credentials = required;
         self
