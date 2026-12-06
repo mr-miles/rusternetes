@@ -49,6 +49,20 @@ fn router_for(storage: Arc<StorageBackend>) -> Router {
     build_router(Arc::new(state), None)
 }
 
+/// Like `router_for`, with the watch-history capacity set as `--watch-history-events` does.
+#[cfg(feature = "redb")]
+fn router_with_history_events(storage: Arc<StorageBackend>, events: usize) -> Router {
+    let state = ApiServerState::new(
+        storage,
+        Arc::new(TokenManager::new(b"test-secret")),
+        Arc::new(AlwaysAllowAuthorizer),
+        Arc::new(MetricsRegistry::new()),
+        true,
+    )
+    .with_watch_history_events(Some(events));
+    build_router(Arc::new(state), None)
+}
+
 /// One of the four code paths that start a resumed watch.
 struct Site {
     name: &'static str,
@@ -492,5 +506,60 @@ mod redb {
             StatusCode::GONE,
             "a revision the store compacted must not be replayed from API-server memory"
         );
+    }
+
+    /// `--watch-history-events N` brings the API-server history buffer back:
+    /// with it, a live watcher's events can be replayed after the store has
+    /// compacted them. This is the opt-in escape hatch for the new default.
+    #[tokio::test]
+    async fn explicit_history_capacity_replays_from_api_server_history() {
+        let (storage, _dir) = redb_storage().await;
+        let router = router_with_history_events(storage.clone(), 500);
+        let site = &sites()[0];
+
+        let mut live = Watch::new(watch_live(&router, site).await);
+        create(&storage, site, "o-1").await;
+        create(&storage, site, "o-2").await;
+        let events = live
+            .wait_for_names(&["o-1", "o-2"], Duration::from_secs(5))
+            .await
+            .expect("live watcher did not see the events");
+        let first_rv = events[0]["object"]["metadata"]["resourceVersion"]
+            .as_str()
+            .expect("event has a resourceVersion")
+            .to_string();
+
+        compact_to_latest(&storage);
+
+        let mut resumed = Watch::new(watch_at(&router, site, &first_rv).await);
+        let replayed = resumed
+            .wait_for_names(&["o-2"], Duration::from_secs(5))
+            .await;
+        assert!(replayed.is_some(), "event was not replayed from history");
+    }
+
+    /// With history disabled explicitly, the same sequence is `410`.
+    #[tokio::test]
+    async fn zero_history_capacity_is_410_after_compaction() {
+        let (storage, _dir) = redb_storage().await;
+        let router = router_with_history_events(storage.clone(), 0);
+        let site = &sites()[0];
+
+        let mut live = Watch::new(watch_live(&router, site).await);
+        create(&storage, site, "z-1").await;
+        create(&storage, site, "z-2").await;
+        let events = live
+            .wait_for_names(&["z-1", "z-2"], Duration::from_secs(5))
+            .await
+            .expect("live watcher did not see the events");
+        let first_rv = events[0]["object"]["metadata"]["resourceVersion"]
+            .as_str()
+            .expect("event has a resourceVersion")
+            .to_string();
+
+        compact_to_latest(&storage);
+
+        let response = watch_at(&router, site, &first_rv).await;
+        assert_eq!(response.status(), StatusCode::GONE);
     }
 }

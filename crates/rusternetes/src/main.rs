@@ -150,6 +150,12 @@ struct Args {
     #[arg(long, default_value = "true", num_args = 0..=1, default_missing_value = "true")]
     skip_auth: bool,
 
+    /// Watch events the API server retains per resource prefix for resumed
+    /// watches. Default: 0 when the storage backend replays from a revision
+    /// itself (etcd, sqlite, redis, redb). Set 0 to disable.
+    #[arg(long)]
+    watch_history_events: Option<usize>,
+
     /// Disable kube-proxy (useful when iptables is not available)
     #[arg(long)]
     disable_proxy: bool,
@@ -418,6 +424,7 @@ async fn run() -> Result<()> {
         tls_self_signed: args.tls,
         tls_san: args.tls_san.clone(),
         skip_auth: args.skip_auth,
+        watch_history_events: args.watch_history_events,
         console_dir: args.console_dir.map(std::path::PathBuf::from),
         client_ca_file: args.client_ca_file.clone(),
         ..Default::default()
@@ -1237,5 +1244,21 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn watch_history_events_is_optional_and_parses_zero() {
+        let default = Args::try_parse_from(["rusternetes"]).unwrap();
+        assert_eq!(default.watch_history_events, None);
+
+        let disabled =
+            Args::try_parse_from(["rusternetes", "--watch-history-events", "0"]).unwrap();
+        assert_eq!(disabled.watch_history_events, Some(0));
+
+        let sized = Args::try_parse_from(["rusternetes", "--watch-history-events", "500"]).unwrap();
+        assert_eq!(sized.watch_history_events, Some(500));
+
+        assert!(Args::try_parse_from(["rusternetes", "--watch-history-events", "-1"]).is_err());
+        assert!(Args::try_parse_from(["rusternetes", "--watch-history-events", "many"]).is_err());
     }
 }
